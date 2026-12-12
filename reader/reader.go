@@ -125,6 +125,11 @@ func (w *whisperReader) Points(metric string, from, until int64) ([]Point, error
 		return nil, err
 	}
 	points := make([]Point, 0)
+	if ts == nil {
+		// The requested range is entirely outside of this file's retention
+		// (or in the future); go-whisper returns no series in that case.
+		return points, nil
+	}
 	for _, sample := range ts.Points() {
 		if math.IsNaN(sample.Value) {
 			continue

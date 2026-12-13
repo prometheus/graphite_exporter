@@ -15,6 +15,8 @@ package collector
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +30,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/statsd_exporter/pkg/mapper"
+
+	"github.com/prometheus/graphite_exporter/reader"
 )
 
 var invalidMetricChars = regexp.MustCompile("[^a-zA-Z0-9_:]")
@@ -38,10 +42,13 @@ type GraphiteCollector struct {
 	mapper             metricMapper
 	sampleCh           chan *graphiteSample
 	lineCh             chan string
+	pickleCh           chan []reader.PickledPoint
 	strictMatch        bool
 	logger             *slog.Logger
 	droppedSamples     prometheus.Counter
 	tagParseFailures   prometheus.Counter
+	pickleFailures     prometheus.Counter
+	pickleFrameErrors  prometheus.Counter
 	lastProcessed      prometheus.Gauge
 	sampleExpiryMetric prometheus.Gauge
 	sampleExpiry       time.Duration
@@ -51,6 +58,7 @@ func NewGraphiteCollector(logger *slog.Logger, strictMatch bool, sampleExpiry ti
 	c := &GraphiteCollector{
 		sampleCh:    make(chan *graphiteSample),
 		lineCh:      make(chan string),
+		pickleCh:    make(chan []reader.PickledPoint),
 		mu:          &sync.Mutex{},
 		samples:     map[string]*graphiteSample{},
 		strictMatch: strictMatch,
@@ -64,6 +72,16 @@ func NewGraphiteCollector(logger *slog.Logger, strictMatch bool, sampleExpiry ti
 			prometheus.CounterOpts{
 				Name: "graphite_tag_parse_failures",
 				Help: "Total count of samples with invalid tags",
+			}),
+		pickleFailures: prometheus.NewCounter(
+			prometheus.CounterOpts{
+				Name: "graphite_pickle_decode_failures_total",
+				Help: "Total count of pickle frames that could not be decoded",
+			}),
+		pickleFrameErrors: prometheus.NewCounter(
+			prometheus.CounterOpts{
+				Name: "graphite_pickle_frame_errors_total",
+				Help: "Total count of pickle connections closed because of an empty or oversized frame",
 			}),
 		lastProcessed: prometheus.NewGauge(
 			prometheus.GaugeOpts{
@@ -95,13 +113,59 @@ func (c *GraphiteCollector) ProcessReader(reader io.Reader) {
 	}
 }
 
+// ProcessPickleReader reads Carbon pickle protocol frames from reader until it
+// ends. A frame that cannot be decoded is counted and skipped. A broken frame
+// header or a frame over the size limit ends the stream, because there is no
+// way to find the next frame boundary after it.
+func (c *GraphiteCollector) ProcessPickleReader(r io.Reader) {
+	for {
+		frame, err := reader.ReadPickleFrame(r, reader.MaxPickleFrameSize)
+		if err != nil {
+			switch {
+			case errors.Is(err, io.EOF):
+			case errors.Is(err, reader.ErrPickleEmptyFrame), errors.Is(err, reader.ErrPickleFrameTooLarge):
+				c.pickleFrameErrors.Inc()
+				c.logger.Info("Closing pickle stream", "err", err)
+			default:
+				// The peer went away mid frame or the connection broke. That
+				// is not a protocol error, so it is not counted.
+				c.logger.Debug("Pickle stream ended", "err", err)
+			}
+			return
+		}
+		points, err := reader.DecodePickle(frame)
+		if err != nil {
+			c.pickleFailures.Inc()
+			c.logger.Info("Invalid pickle frame", "err", err)
+			continue
+		}
+		c.pickleCh <- points
+	}
+}
+
 func (c *GraphiteCollector) SetMapper(m metricMapper) {
 	c.mapper = m
 }
 
 func (c *GraphiteCollector) processLines() {
-	for line := range c.lineCh {
-		c.processLine(line)
+	lineCh, pickleCh := c.lineCh, c.pickleCh
+	for lineCh != nil || pickleCh != nil {
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				lineCh = nil
+				continue
+			}
+			c.processLine(line)
+		case points, ok := <-pickleCh:
+			if !ok {
+				pickleCh = nil
+				continue
+			}
+			for _, p := range points {
+				c.processPoint(p)
+			}
+		}
 	}
 }
 
@@ -143,9 +207,58 @@ func (c *GraphiteCollector) processLine(line string) {
 
 	originalName := parts[0]
 
+	target, ok := c.resolve(line, originalName)
+	if !ok {
+		return
+	}
+
+	value, err := strconv.ParseFloat(parts[1], 64)
+	if err != nil {
+		c.logger.Info("Invalid value", "line", line)
+		return
+	}
+
+	timestamp, err := strconv.ParseFloat(parts[2], 64)
+	if err != nil {
+		c.logger.Info("Invalid timestamp", "line", line)
+		return
+	}
+	c.emit(originalName, target, value, timestamp)
+}
+
+// processPoint handles a data point received over the pickle protocol. The
+// path goes through the same tag parsing and mapping as a plaintext line.
+func (c *GraphiteCollector) processPoint(p reader.PickledPoint) {
+	// The description is only built when someone reads debug logs, because a
+	// pickle frame can carry many points.
+	var desc string
+	if c.logger.Enabled(context.Background(), slog.LevelDebug) {
+		desc = fmt.Sprintf("%s %s %s", p.Path,
+			strconv.FormatFloat(p.Value, 'g', -1, 64), strconv.FormatFloat(p.Timestamp, 'f', -1, 64))
+		c.logger.Debug("Incoming pickle point", "point", desc)
+	}
+
+	target, ok := c.resolve(desc, p.Path)
+	if !ok {
+		return
+	}
+	c.emit(p.Path, target, p.Value, p.Timestamp)
+}
+
+// sampleTarget is the metric name, labels and value scale that the mapping
+// assigns to an incoming Graphite path.
+type sampleTarget struct {
+	name   string
+	labels prometheus.Labels
+	scale  mapper.MaybeFloat64
+}
+
+// resolve parses tags in originalName and applies the mapping. It returns false
+// if the mapping says the sample should be dropped. desc is only used for logs.
+func (c *GraphiteCollector) resolve(desc, originalName string) (sampleTarget, bool) {
 	parsedName, labels, err := c.parseMetricNameAndTags(originalName)
 	if err != nil {
-		c.logger.Debug("Invalid tags", "line", line, "err", err.Error())
+		c.logger.Debug("Invalid tags", "line", desc, "err", err.Error())
 	}
 
 	mapping, mappingLabels, mappingPresent := c.mapper.GetMapping(parsedName, mapper.MetricTypeGauge)
@@ -154,39 +267,32 @@ func (c *GraphiteCollector) processLine(line string) {
 	maps.Copy(labels, mappingLabels)
 
 	if (mappingPresent && mapping.Action == mapper.ActionTypeDrop) || (!mappingPresent && c.strictMatch) {
-		c.logger.Debug("Dropped line", "line", line)
+		c.logger.Debug("Dropped line", "line", desc)
 		c.droppedSamples.Inc()
-		return
+		return sampleTarget{}, false
 	}
 
-	var name string
+	target := sampleTarget{labels: labels}
 	if mappingPresent {
-		name = invalidMetricChars.ReplaceAllString(mapping.Name, "_")
+		target.name = invalidMetricChars.ReplaceAllString(mapping.Name, "_")
+		target.scale = mapping.Scale
 	} else {
-		name = invalidMetricChars.ReplaceAllString(parsedName, "_")
+		target.name = invalidMetricChars.ReplaceAllString(parsedName, "_")
 	}
+	return target, true
+}
 
-	value, err := strconv.ParseFloat(parts[1], 64)
-	if err != nil {
-		c.logger.Info("Invalid value", "line", line)
-		return
-	}
-	if mappingPresent && mapping.Scale.Set {
-		value *= mapping.Scale.Val
-	}
-
-	timestamp, err := strconv.ParseFloat(parts[2], 64)
-	if err != nil {
-		c.logger.Info("Invalid timestamp", "line", line)
-		return
+func (c *GraphiteCollector) emit(originalName string, target sampleTarget, value, timestamp float64) {
+	if target.scale.Set {
+		value *= target.scale.Val
 	}
 	sample := graphiteSample{
 		OriginalName: originalName,
-		Name:         name,
+		Name:         target.name,
 		Value:        value,
-		Labels:       labels,
+		Labels:       target.labels,
 		Type:         prometheus.GaugeValue,
-		Help:         fmt.Sprintf("Graphite metric %s", name),
+		Help:         fmt.Sprintf("Graphite metric %s", target.name),
 		Timestamp:    time.Unix(int64(timestamp), int64(math.Mod(timestamp, 1.0)*1e9)),
 	}
 	c.logger.Debug("Processing sample", "sample", sample)
@@ -226,6 +332,8 @@ func (c GraphiteCollector) Collect(ch chan<- prometheus.Metric) {
 	c.lastProcessed.Collect(ch)
 	c.sampleExpiryMetric.Collect(ch)
 	c.tagParseFailures.Collect(ch)
+	c.pickleFailures.Collect(ch)
+	c.pickleFrameErrors.Collect(ch)
 
 	c.mu.Lock()
 	samples := make([]*graphiteSample, 0, len(c.samples))
@@ -254,6 +362,8 @@ func (c GraphiteCollector) Describe(ch chan<- *prometheus.Desc) {
 	c.lastProcessed.Describe(ch)
 	c.sampleExpiryMetric.Describe(ch)
 	c.tagParseFailures.Describe(ch)
+	c.pickleFailures.Describe(ch)
+	c.pickleFrameErrors.Describe(ch)
 }
 
 type graphiteSample struct {

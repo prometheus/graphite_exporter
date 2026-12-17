@@ -33,6 +33,35 @@ Metrics will be available on [http://localhost:9108/metrics](http://localhost:91
 To avoid using unbounded memory, metrics will be garbage collected five minutes after
 they are last pushed to. This is configurable with the `--graphite.sample-expiry` flag.
 
+## Pickle protocol
+
+Some Graphite clients, such as Apache Druid's Graphite emitter and Python programs that follow the Carbon documentation, send samples with the [Carbon pickle protocol](https://graphite.readthedocs.io/en/latest/feeding-carbon.html#the-pickle-protocol) instead of plaintext lines. It uses its own port, so it is off by default. Turn it on by giving the exporter a TCP address:
+
+```sh
+./graphite_exporter --graphite.pickle-listen-address=:9110
+```
+
+Each message is a 4 byte big endian length followed by a pickled list of `(path, (timestamp, value))` tuples. Paths go through the same tag parsing, mapping and `--graphite.mapping-strict-match` handling as plaintext lines, and the samples are expired in the same way. A Python client looks like this:
+
+```python
+import pickle
+import socket
+import struct
+import time
+
+now = int(time.time())
+payload = pickle.dumps([
+    ("servers.web1.requests;dc=eu", (now, 42)),
+    ("servers.web1.latency", (now, 0.25)),
+], protocol=2)
+with socket.create_connection(("localhost", 9110)) as sock:
+    sock.sendall(struct.pack("!L", len(payload)) + payload)
+```
+
+The exporter does not run a general Python unpickler. It decodes only the opcodes needed for lists, tuples, strings, integers and floats from every pickle protocol, 0 to 5, and rejects anything else, including any attempt to construct objects. Protocol 0, the text format that Python 2 and Java clients such as the Dropwizard metrics library write, is supported, including numbers sent as quoted strings. A message that cannot be decoded is skipped and counted in `graphite_pickle_decode_failures_total`. A message over 4 MiB or with a length of zero closes the connection and is counted in `graphite_pickle_frame_errors_total`. Up to one message of that size is buffered for every open connection, so only expose the port to clients you trust.
+
+For Apache Druid, point the Graphite emitter at this port and set `druid.emitter.graphite.protocol=pickle`. Druid's plaintext mode keeps working on `--graphite.listen-address`.
+
 ## Graphite Tags
 
 The graphite_exporter accepts metrics in the [tagged carbon format](https://graphite.readthedocs.io/en/latest/tags.html). In the case where there are valid and invalid tags supplied in one metric, the invalid tags will be dropped and the `graphite_tag_parse_failures` counter will be incremented. The exporter accepts inconsistent label sets, but this may cause issues querying the data in Prometheus.

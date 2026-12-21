@@ -330,9 +330,13 @@ func TestProcessLineInvalidTagsScrape(t *testing.T) {
 	}
 
 	var wantFailures float64
+	var wantExported int
 	for _, l := range lines {
 		assert.NotPanics(t, func() { c.processLine(l.line) }, l.line)
 		wantFailures += l.tagFailures
+		if l.wantExported {
+			wantExported++
+		}
 	}
 	// Flush: processSamples handles messages in order, so every sample sent
 	// above is stored before it sees nil.
@@ -341,7 +345,7 @@ func TestProcessLineInvalidTagsScrape(t *testing.T) {
 	c.mu.Lock()
 	stored := len(c.samples)
 	c.mu.Unlock()
-	assert.Equal(t, len(lines)-1, stored, "empty-name line must not be stored")
+	assert.Equal(t, wantExported, stored, "empty-name line must not be stored")
 
 	assert.NotPanics(t, func() {
 		mfs, err := reg.Gather()
@@ -352,7 +356,7 @@ func TestProcessLineInvalidTagsScrape(t *testing.T) {
 				series += len(mf.GetMetric())
 			}
 		}
-		assert.Equal(t, len(lines)-1, series)
+		assert.Equal(t, wantExported, series)
 	})
 	assert.Equal(t, wantFailures, testutil.ToFloat64(c.tagParseFailures))
 	assert.Equal(t, float64(0), testutil.ToFloat64(c.droppedSamples))

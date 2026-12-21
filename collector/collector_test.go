@@ -51,6 +51,29 @@ func TestParseNameAndTags(t *testing.T) {
 			},
 			willError: true,
 		},
+		"empty tag name": {
+			line:       "metric;=value1;tag2=value2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag2": "value2",
+			},
+			willError: true,
+		},
+		"reserved tag name": {
+			line:       "metric;__name__=value1;tag2=value2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag2": "value2",
+			},
+			willError: true,
+		},
+		"invalid characters in tag name": {
+			line:       "metric;tag-1=value1",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag_1": "value1",
+			},
+		},
 		"no tag value in middle": {
 			line:       "my_simple_metric_with_bad_tags;tag1=value3;tag2;tag3=value4",
 			parsedName: "my_simple_metric_with_bad_tags",

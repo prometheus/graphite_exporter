@@ -123,9 +123,17 @@ func (c *GraphiteCollector) parseMetricNameAndTags(name string) (string, prometh
 			continue
 		}
 
-		k := kv[0]
-		v := kv[1]
-		labels[k] = v
+		// Sanitise the tag name the same way as the metric name, and
+		// drop names that are still not valid label names (empty or
+		// reserved "__" prefix): NewDesc would record an error for
+		// them and MustNewConstMetric would panic at scrape time.
+		k := invalidMetricChars.ReplaceAllString(kv[0], "_")
+		if k == "" || strings.HasPrefix(k, "__") {
+			c.tagParseFailures.Inc()
+			err = fmt.Errorf("error parsing tag %s", tag)
+			continue
+		}
+		labels[k] = kv[1]
 	}
 
 	return parsedName, labels, err
@@ -164,6 +172,12 @@ func (c *GraphiteCollector) processLine(line string) {
 		name = invalidMetricChars.ReplaceAllString(mapping.Name, "_")
 	} else {
 		name = invalidMetricChars.ReplaceAllString(parsedName, "_")
+	}
+
+	if name == "" {
+		c.logger.Info("Empty metric name", "line", line)
+		c.droppedSamples.Inc()
+		return
 	}
 
 	value, err := strconv.ParseFloat(parts[1], 64)

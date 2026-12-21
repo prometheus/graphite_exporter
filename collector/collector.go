@@ -19,17 +19,45 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/statsd_exporter/pkg/mapper"
 )
 
-var invalidMetricChars = regexp.MustCompile("[^a-zA-Z0-9_:]")
+func isValidMetricChar(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') || r == '_' || r == ':'
+}
+
+// sanitizeName replaces every character that is not valid in a metric name
+// with '_'. It does not allocate unless an invalid character is found.
+func sanitizeName(s string) string {
+	for i := 0; i < len(s); i++ {
+		if !isValidMetricChar(rune(s[i])) {
+			return sanitizeNameSlow(s, i)
+		}
+	}
+	return s
+}
+
+func sanitizeNameSlow(s string, firstInvalid int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:firstInvalid])
+	for _, r := range s[firstInvalid:] {
+		if isValidMetricChar(r) {
+			b.WriteByte(byte(r))
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
 
 type GraphiteCollector struct {
 	samples            map[string]*graphiteSample
@@ -122,9 +150,24 @@ func (c *GraphiteCollector) parseMetricNameAndTags(name string) (string, prometh
 			continue
 		}
 
-		k := kv[0]
-		v := kv[1]
-		labels[k] = v
+		// Empty and "__"-prefixed names make NewDesc fail, which panics in Collect.
+		k := sanitizeName(kv[0])
+		if k == "" || strings.HasPrefix(k, "__") {
+			c.tagParseFailures.Inc()
+			err = fmt.Errorf("error parsing tag %s", tag)
+			continue
+		}
+		if !utf8.ValidString(kv[1]) {
+			c.tagParseFailures.Inc()
+			err = fmt.Errorf("error parsing tag %s", tag)
+			continue
+		}
+		if _, ok := labels[k]; ok {
+			c.tagParseFailures.Inc()
+			err = fmt.Errorf("duplicate tag %s", tag)
+			continue
+		}
+		labels[k] = kv[1]
 	}
 
 	return parsedName, labels, err
@@ -166,9 +209,14 @@ func (c *GraphiteCollector) processLine(line string) {
 
 	var name string
 	if mappingPresent {
-		name = invalidMetricChars.ReplaceAllString(mapping.Name, "_")
+		name = sanitizeName(mapping.Name)
 	} else {
-		name = invalidMetricChars.ReplaceAllString(parsedName, "_")
+		name = sanitizeName(parsedName)
+	}
+
+	if name == "" {
+		c.logger.Info("Empty metric name", "line", line)
+		return
 	}
 
 	value, err := strconv.ParseFloat(parts[1], 64)

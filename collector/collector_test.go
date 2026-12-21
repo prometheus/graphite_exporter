@@ -14,11 +14,13 @@
 package collector
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/statsd_exporter/pkg/mapper"
 	"github.com/stretchr/testify/assert"
@@ -51,6 +53,45 @@ func TestParseNameAndTags(t *testing.T) {
 			},
 			willError: true,
 		},
+		"empty tag name": {
+			line:       "metric;=value1;tag2=value2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag2": "value2",
+			},
+			willError: true,
+		},
+		"reserved tag name": {
+			line:       "metric;__name__=value1;tag2=value2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag2": "value2",
+			},
+			willError: true,
+		},
+		"invalid characters in tag name": {
+			line:       "metric;tag-1=value1",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag_1": "value1",
+			},
+		},
+		"invalid UTF-8 tag value": {
+			line:       "metric;tag1=\xff;tag2=value2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"tag2": "value2",
+			},
+			willError: true,
+		},
+		"duplicate tag name after sanitising": {
+			line:       "metric;a-b=1;a_b=2",
+			parsedName: "metric",
+			labels: prometheus.Labels{
+				"a_b": "1",
+			},
+			willError: true,
+		},
 		"no tag value in middle": {
 			line:       "my_simple_metric_with_bad_tags;tag1=value3;tag2;tag3=value4",
 			parsedName: "my_simple_metric_with_bad_tags",
@@ -64,9 +105,14 @@ func TestParseNameAndTags(t *testing.T) {
 
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
+			before := testutil.ToFloat64(c.tagParseFailures)
 			n, parsedLabels, err := c.parseMetricNameAndTags(testCase.line)
-			if !testCase.willError {
+			if testCase.willError {
+				assert.Error(t, err, "Expected error parsing %s", testCase.line)
+				assert.Greater(t, testutil.ToFloat64(c.tagParseFailures), before)
+			} else {
 				assert.NoError(t, err, "Got unexpected error parsing %s", testCase.line)
+				assert.Equal(t, before, testutil.ToFloat64(c.tagParseFailures))
 			}
 			assert.Equal(t, testCase.parsedName, n)
 			assert.Equal(t, testCase.labels, parsedLabels)
@@ -203,6 +249,10 @@ func TestProcessLine(t *testing.T) {
 			mappingPresent: true,
 			value:          float64(9003),
 		},
+		"empty metric name is dropped": {
+			line:     ";a=b 1 1700000000",
+			willFail: true,
+		},
 		"scaled metric": {
 			line: "my.scaled.metric 9001 1534620625",
 			name: "my_scaled_metric",
@@ -253,4 +303,61 @@ func TestProcessLine(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Lines that used to make NewDesc fail must neither panic in Collect nor
+// make Gather return an error.
+func TestProcessLineInvalidTagsScrape(t *testing.T) {
+	c := NewGraphiteCollector(promslog.NewNopLogger(), false, 5*time.Minute)
+	c.mapper = &mockMapper{present: false}
+
+	// Not a pedantic registry: Describe intentionally yields no descriptors for
+	// Graphite samples, which the pedantic checks would flag as unregistered.
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+
+	now := time.Now().Unix()
+	lines := []struct {
+		line         string
+		tagFailures  float64
+		wantExported bool
+	}{
+		{line: fmt.Sprintf("foo0;=x %d %d", 1, now), tagFailures: 1, wantExported: true},
+		{line: fmt.Sprintf("foo1;__name__=x %d %d", 1, now), tagFailures: 1, wantExported: true},
+		{line: fmt.Sprintf("foo2;a=\xff %d %d", 1, now), tagFailures: 1, wantExported: true},
+		{line: fmt.Sprintf("foo3;a-b=1;a_b=2 %d %d", 1, now), tagFailures: 1, wantExported: true},
+		{line: fmt.Sprintf(";a=b %d %d", 1, now), wantExported: false},
+	}
+
+	var wantFailures float64
+	var wantExported int
+	for _, l := range lines {
+		assert.NotPanics(t, func() { c.processLine(l.line) }, l.line)
+		wantFailures += l.tagFailures
+		if l.wantExported {
+			wantExported++
+		}
+	}
+	// Flush: processSamples handles messages in order, so every sample sent
+	// above is stored before it sees nil.
+	c.sampleCh <- nil
+
+	c.mu.Lock()
+	stored := len(c.samples)
+	c.mu.Unlock()
+	assert.Equal(t, wantExported, stored, "empty-name line must not be stored")
+
+	assert.NotPanics(t, func() {
+		mfs, err := reg.Gather()
+		assert.NoError(t, err)
+		var series int
+		for _, mf := range mfs {
+			if strings.HasPrefix(mf.GetName(), "foo") {
+				series += len(mf.GetMetric())
+			}
+		}
+		assert.Equal(t, wantExported, series)
+	})
+	assert.Equal(t, wantFailures, testutil.ToFloat64(c.tagParseFailures))
+	assert.Equal(t, float64(0), testutil.ToFloat64(c.droppedSamples))
 }

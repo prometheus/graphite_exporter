@@ -88,19 +88,28 @@ func (w *whisperReader) GetMinAndMaxTimestamps() (int64, int64, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		ts, err := wdb.Fetch(math.MinInt32, math.MaxInt32)
-		if err != nil {
-			return 0, 0, err
+		// A fetch reads one archive only. The first one here is the coarsest,
+		// which reaches back furthest but can miss the newest samples.
+		starts := []int{math.MinInt32}
+		now := int(whisper.Now().Unix())
+		for _, retention := range wdb.Retentions() {
+			starts = append(starts, now-retention.MaxRetention()+retention.SecondsPerPoint())
 		}
-		for _, sample := range ts.Points() {
-			if math.IsNaN(sample.Value) {
-				continue
+		for _, start := range starts {
+			ts, err := wdb.Fetch(start, math.MaxInt32)
+			if err != nil {
+				return 0, 0, err
 			}
-			if sample.Time < sampleMin {
-				sampleMin = sample.Time
-			}
-			if sample.Time > sampleMax {
-				sampleMax = sample.Time
+			for _, sample := range ts.Points() {
+				if math.IsNaN(sample.Value) {
+					continue
+				}
+				if sample.Time < sampleMin {
+					sampleMin = sample.Time
+				}
+				if sample.Time > sampleMax {
+					sampleMax = sample.Time
+				}
 			}
 		}
 		err = wdb.Close()

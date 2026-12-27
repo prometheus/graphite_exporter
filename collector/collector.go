@@ -202,6 +202,15 @@ func (c *GraphiteCollector) processLine(line string) {
 		return
 	}
 
+	// A label value that is not valid UTF-8 panics in Collect. Drop the line and
+	// not only the label, which may be what tells two series apart.
+	for k, v := range mappingLabels {
+		if !utf8.ValidString(v) {
+			c.logger.Info("Invalid UTF-8 in mapped label value", "label", k, "line", line)
+			return
+		}
+	}
+
 	var name string
 	if mappingPresent {
 		name = sanitizeName(mapping.Name)

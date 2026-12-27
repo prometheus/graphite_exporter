@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/common/promslog"
 	"github.com/prometheus/statsd_exporter/pkg/mapper"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseNameAndTags(t *testing.T) {
@@ -360,4 +361,34 @@ func TestProcessLineInvalidTagsScrape(t *testing.T) {
 	})
 	assert.Equal(t, wantFailures, testutil.ToFloat64(c.tagParseFailures))
 	assert.Equal(t, float64(0), testutil.ToFloat64(c.droppedSamples))
+}
+
+// A mapping can copy invalid UTF-8 from the metric name into a label value.
+func TestProcessLineInvalidMappedLabelScrape(t *testing.T) {
+	m := &mapper.MetricMapper{}
+	require.NoError(t, m.InitFromYAMLString(`
+mappings:
+- match: servers.*.cpu
+  name: cpu
+  labels:
+    host: $1
+`))
+	c := NewGraphiteCollector(promslog.NewNopLogger(), false, 5*time.Minute)
+	c.SetMapper(m)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+
+	now := time.Now().Unix()
+	c.processLine(fmt.Sprintf("servers.a\xff.cpu 1 %d", now))
+	c.processLine(fmt.Sprintf("servers.é.cpu 2 %d", now))
+	// Flush, as in TestProcessLineInvalidTagsScrape.
+	c.sampleCh <- nil
+
+	assert.NotPanics(t, func() {
+		assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP cpu Graphite metric cpu
+# TYPE cpu gauge
+cpu{host="é"} 2
+`), "cpu"))
+	})
 }

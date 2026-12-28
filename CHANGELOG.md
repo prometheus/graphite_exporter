@@ -1,5 +1,7 @@
 ## Unreleased
 
+* [FEATURE] Add opt-in Graphite pickle protocol listener, `--graphite.pickle-listen-address` #76
+
 ## 0.17.0 / 2026-07-08
 
 * [FEATURE] Add metric and debug log for dropped samples #301

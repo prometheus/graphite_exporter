@@ -16,12 +16,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"time"
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/prometheus/client_golang/prometheus"
@@ -42,6 +45,7 @@ import (
 var (
 	metricsPath     = kingpin.Flag("web.telemetry-path", "Path under which to expose Prometheus metrics.").Default("/metrics").String()
 	graphiteAddress = kingpin.Flag("graphite.listen-address", "TCP and UDP address on which to accept samples.").Default(":9109").String()
+	pickleAddress   = kingpin.Flag("graphite.pickle-listen-address", "TCP address on which to accept samples in the Graphite pickle protocol. Disabled if empty.").Default("").String()
 	mappingConfig   = kingpin.Flag("graphite.mapping-config", "Metric mapping configuration file name.").Default("").String()
 	sampleExpiry    = kingpin.Flag("graphite.sample-expiry", "How long a sample is valid for.").Default("5m").Duration()
 	strictMatch     = kingpin.Flag("graphite.mapping-strict-match", "Only store metrics that match the mapping configuration.").Bool()
@@ -124,19 +128,16 @@ func main() {
 		logger.Error("Error binding to TCP socket", "err", err)
 		os.Exit(1)
 	}
-	go func() {
-		for {
-			conn, err := tcpSock.Accept()
-			if err != nil {
-				logger.Error("Error accepting TCP connection", "err", err)
-				continue
-			}
-			go func() {
-				defer conn.Close()
-				c.ProcessReader(conn)
-			}()
+	go serveTCP(logger, tcpSock, c.ProcessReader)
+
+	if *pickleAddress != "" {
+		pickleSock, err := net.Listen("tcp", *pickleAddress)
+		if err != nil {
+			logger.Error("Error binding to pickle TCP socket", "err", err)
+			os.Exit(1)
 		}
-	}()
+		go serveTCP(logger, pickleSock, c.ProcessPickleReader)
+	}
 
 	udpAddress, err := net.ResolveUDPAddr("udp", *graphiteAddress)
 	if err != nil {
@@ -165,7 +166,7 @@ func main() {
 		landingConfig := web.LandingConfig{
 			Name:        "Graphite Exporter",
 			Description: "Prometheus Graphite Exporter",
-			ExtraHTML:   `<p>Accepting plaintext Graphite samples over TCP and UDP on ` + *graphiteAddress + `</p>`,
+			ExtraHTML:   landingHTML(*graphiteAddress, *pickleAddress),
 			Version:     version.Info(),
 			Links: []web.LandingLinks{
 				{
@@ -187,6 +188,14 @@ func main() {
 		logger.Error("error running HTTP server", "err", err)
 		os.Exit(1)
 	}
+}
+
+func landingHTML(graphiteAddress, pickleAddress string) string {
+	html := `<p>Accepting plaintext Graphite samples over TCP and UDP on ` + graphiteAddress + `</p>`
+	if pickleAddress != "" {
+		html += `<p>Accepting pickle protocol Graphite samples over TCP on ` + pickleAddress + `</p>`
+	}
+	return html
 }
 
 // TODO(mr): this is copied verbatim from statsd_exporter/main.go. It should be a
@@ -211,4 +220,30 @@ func getCache(cacheSize int, cacheType string, registerer prometheus.Registerer)
 	}
 
 	return cache, nil
+}
+
+// serveTCP accepts connections on ln until it is closed and hands each one to
+// handle in its own goroutine. After an accept error it waits briefly, so a
+// condition that persists, such as running out of file descriptors, does not
+// spin the CPU and flood the log.
+func serveTCP(logger *slog.Logger, ln net.Listener, handle func(io.Reader)) {
+	const maxDelay = time.Second
+	delay := 5 * time.Millisecond
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			logger.Error("Error accepting TCP connection", "addr", ln.Addr().String(), "err", err)
+			time.Sleep(delay)
+			delay = min(delay*2, maxDelay)
+			continue
+		}
+		delay = 5 * time.Millisecond
+		go func() {
+			defer conn.Close()
+			handle(conn)
+		}()
+	}
 }

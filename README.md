@@ -100,6 +100,71 @@ servers.rack-003-server-c4de.networking.subnetworks.transmissions.eth0.failure.m
   => servers_networking_transmissions_failure_mean_rate{device="eth0",hostname="rack-003-server-c4de"}
 ```
 
+#### Regex matching
+
+A mapping can use a regular expression instead of a glob pattern by setting
+`match_type: regex`. Use a regex when a glob cannot express the match, for
+example to restrict a label value to a character set or to reuse parts of the
+metric name in a different order. Regex mappings are evaluated only after all
+glob mappings, in the order they appear in the configuration file, and the
+first matching regex wins. Capture groups are referenced as `$1`, `$2`, ...
+in the `name` and `labels`, or as `${1}` when the reference is immediately
+followed by other word characters. Literal dots in the metric name must be
+escaped as `\.`, as in the `servers` example above:
+
+```yaml
+mappings:
+- match: 'datacenter\.([a-z]+)\.rack([0-9]+)\.power\.watts'
+  match_type: regex
+  name: 'rack_power_watts'
+  labels:
+    datacenter: '$1'
+    rack: '$2'
+```
+
+This would transform the example graphite metric as follows:
+
+```console
+datacenter.ord.rack07.power.watts
+  => rack_power_watts{datacenter="ord", rack="07"}
+```
+
+#### Catching unmatched metrics with a catch-all mapping
+
+As described above, metrics that match no mapping are exported with a
+sanitized name and no labels, and the `--graphite.mapping-strict-match` flag
+discards them instead. A third option is a catch-all regex mapping placed at
+the very end of the mapping list. It gathers every metric that was not matched
+by an earlier mapping into a single Prometheus metric, keeping the original
+graphite name in a label:
+
+```yaml
+mappings:
+# ... your regular mappings ...
+- match: '.+'
+  match_type: regex
+  name: 'graphite_unmatched'
+  labels:
+    metric: '$0'
+```
+
+The difference between the two ways of handling unmatched metrics is
+visibility:
+
+* With `--graphite.mapping-strict-match`, unmatched metrics are dropped
+  silently. Nothing is exported, so there is no way to tell from Prometheus
+  which metrics are being discarded.
+* With a catch-all mapping, unmatched metrics stay visible and countable
+  under one metric name, and the `metric` label shows exactly which graphite
+  metrics have no mapping yet. This is a practical way to discover stray
+  metrics and to see what strict matching would drop before enabling it.
+  Note that every distinct unmatched metric name becomes a distinct label
+  value, so once the missing mappings are written, remove the catch-all or
+  switch to `--graphite.mapping-strict-match`.
+
+A catch-all mapping can also be combined with `action: drop` to discard
+unmatched metrics without the strict-match flag.
+
 ### Conversion from legacy configuration
 
 If you have an existing config file using the legacy mapping syntax, you may use [statsd-exporter-convert](https://github.com/bakins/statsd-exporter-convert) to update to the new YAML based syntax.  Here we convert the old example synatx:
@@ -178,7 +243,6 @@ Graphite Exporter supports TLS and basic authentication. This enables better con
 
 To use TLS and/or basic authentication, you need to pass a configuration file using the `--web.config.file` parameter. The format of the file is described
 [in the exporter-toolkit repository](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md).
-
 
 
 [circleci]: https://circleci.com/gh/prometheus/graphite_exporter

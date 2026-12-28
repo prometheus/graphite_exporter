@@ -47,7 +47,18 @@ By default, labels explicitly specified in configuration take precedence over la
 ### YAML Config
 
 The graphite_exporter can be configured to translate specific dot-separated
-graphite metrics into labeled Prometheus metrics via YAML configuration file.  This file shares syntax and logic with [statsd_exporter](https://github.com/prometheus/statsd_exporter).  Please follow the statsd_exporter documentation for usage information.  However, graphite_exporter does not support *all* parsing features at this time.  Any feature based on the 'timer_type' option will not function.  Otherwise, regex matching, groups, match/drop behavior, should work as expected.
+graphite metrics into labeled Prometheus metrics via a YAML configuration file.
+This file shares syntax and logic with [statsd_exporter](https://github.com/prometheus/statsd_exporter).
+Please follow the statsd_exporter documentation for usage information. However,
+graphite_exporter does not support *all* parsing features at this time. Any
+feature based on the `timer_type` option will not function. Otherwise, regex
+matching, groups, match/drop behavior, should work as expected.
+
+Each mapping rule has a `match` pattern. By default, `match_type` is `glob`:
+`*` matches one dot-separated segment and captures it for use in `name` and
+`labels` as `$1`, `$2`, ... (or `${1}`, ...). Set `match_type: regex` to use a
+Go regular expression instead; capture groups can be referenced the same way in
+`name` and `labels`.
 
 Metrics that don't match any mapping in the configuration file are translated
 into Prometheus metrics without any labels and with names in which every
@@ -78,7 +89,7 @@ mappings:
 - match: 'servers\.(.*)\.networking\.subnetworks\.transmissions\.([a-z0-9-]+)\.(.*)'
   match_type: regex
   name: 'servers_networking_transmissions_${3}'
-  labels: 
+  labels:
     hostname: ${1}
     device: ${2}
 ```
@@ -99,6 +110,55 @@ test.web-server.foo.bar
 servers.rack-003-server-c4de.networking.subnetworks.transmissions.eth0.failure.mean_rate
   => servers_networking_transmissions_failure_mean_rate{device="eth0",hostname="rack-003-server-c4de"}
 ```
+
+#### Regex catch-all for unmatched metrics
+
+When you use regex mappings, place more specific rules before more general ones.
+A final catch-all regex mapping can make metrics that did not match earlier
+rules visible, instead of leaving them as unmapped Graphite-derived names:
+
+```yaml
+mappings:
+  - match: 'servers\.(.*)\.networking\.subnetworks\.transmissions\.([a-z0-9-]+)\.(.*)'
+    match_type: regex
+    name: 'servers_networking_transmissions_${3}'
+    labels:
+      hostname: ${1}
+      device: ${2}
+  # Catch-all: keep metrics not matched by earlier rules visible.
+  - match: '.*'
+    match_type: regex
+    name: graphite_unmatched_metric
+    labels:
+      original_metric: $0
+```
+
+With this configuration, a metric that does not match an earlier rule (for
+example `some.new.metric`) is exported as
+`graphite_unmatched_metric{original_metric="some.new.metric"}`. This makes
+missing mappings easy to discover in Prometheus. Place the catch-all last:
+regex mappings are checked after glob mappings, and the first regex match wins.
+
+#### Dropping unmatched metrics vs. using a catch-all
+
+There are two common ways to handle metrics that do not match your mappings:
+
+- **Drop unmatched metrics with strict matching** (`--graphite.mapping-strict-match`):
+  only metrics that match a mapping rule are stored. Metrics that match no rule
+  are not exported, and the `graphite_dropped_samples_total` counter increases.
+  Use this when you want an explicit allowlist and do not want unknown metrics
+  stored.
+- **Use a catch-all regex mapping** (as above): metrics that match no earlier
+  rule are still exported, but under a dedicated metric name/label that
+  indicates they were not mapped by a specific rule. Use this when you want
+  visibility into missing mappings while iterating on configuration.
+
+The catch-all approach is useful for discovery, but it still creates exported
+series. If you capture the original metric name in a label (such as `$0`),
+expect one series per unmatched metric name and watch cardinality. If you only
+need to know that drops are happening, prefer `--graphite.mapping-strict-match`
+and alert on `graphite_dropped_samples_total`; if you need to drop selected
+metrics in the mapping file itself, use `action: drop` on a specific rule.
 
 ### Conversion from legacy configuration
 

@@ -75,3 +75,20 @@ func TestGetPoints(t *testing.T) {
 		require.Equal(t, p, points[pos])
 	}
 }
+
+func TestGetPointsOutsideRetention(t *testing.T) {
+	dir := t.TempDir()
+	retentions, err := whisper.ParseRetentionDefs("60s:1h")
+	require.NoError(t, err)
+	wsp, err := whisper.Create(dir+"/short.wsp", retentions, whisper.Average, 0.5)
+	require.NoError(t, err)
+	require.NoError(t, wsp.Close())
+
+	reader := NewReader(dir)
+	// Ask for a range that ended a day before the file's retention window, as
+	// happens when backfilling metrics with different retentions.
+	until := whisper.Now().Add(-24 * time.Hour).Unix()
+	points, err := reader.Points("short", 1000*(until-7200), 1000*until)
+	require.NoError(t, err)
+	require.Empty(t, points)
+}

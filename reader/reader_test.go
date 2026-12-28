@@ -15,6 +15,7 @@ package reader
 
 import (
 	"math"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -74,4 +75,25 @@ func TestGetPoints(t *testing.T) {
 		pos := len(points) - len(expectedLastPoints) + i
 		require.Equal(t, p, points[pos])
 	}
+}
+
+func TestGetMinAndMaxTimestampUsesEveryArchive(t *testing.T) {
+	dir := t.TempDir()
+	retentions, err := whisper.ParseRetentionDefs("60s:1d,1h:30d")
+	require.NoError(t, err)
+	wdb, err := whisper.Create(filepath.Join(dir, "metric.wsp"), retentions, whisper.Average, 0.5)
+	require.NoError(t, err)
+
+	// 20 minutes into an hour the hourly archive has no point for it yet.
+	newest := 1640000000/3600*3600 + 20*60
+	oldest := newest - 5*3600
+	for ts := oldest; ts <= newest; ts += 60 {
+		require.NoError(t, wdb.Update(1, ts))
+	}
+	require.NoError(t, wdb.Close())
+
+	minTS, maxTS, err := NewReader(dir).GetMinAndMaxTimestamps()
+	require.NoError(t, err)
+	require.Equal(t, int64(1000*newest), maxTS)
+	require.LessOrEqual(t, minTS, int64(1000*oldest))
 }

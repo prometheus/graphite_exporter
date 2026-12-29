@@ -224,7 +224,7 @@ func (c *GraphiteCollector) processLine(line string) {
 	}
 
 	timestamp, err := strconv.ParseFloat(parts[2], 64)
-	if err != nil {
+	if err != nil || math.IsNaN(timestamp) || math.IsInf(timestamp, 0) {
 		c.logger.Info("Invalid timestamp", "line", line)
 		return
 	}

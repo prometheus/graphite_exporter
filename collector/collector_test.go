@@ -361,3 +361,31 @@ func TestProcessLineInvalidTagsScrape(t *testing.T) {
 	assert.Equal(t, wantFailures, testutil.ToFloat64(c.tagParseFailures))
 	assert.Equal(t, float64(0), testutil.ToFloat64(c.droppedSamples))
 }
+
+// A non-finite timestamp (NaN, +Inf, -Inf) parses as a float but is not a
+// valid sample time: it must be dropped like other invalid timestamps
+// instead of overwriting the previous good sample for the same series.
+func TestProcessLineNonFiniteTimestamp(t *testing.T) {
+	c := NewGraphiteCollector(promslog.NewNopLogger(), false, 5*time.Minute)
+	c.mapper = &mockMapper{present: false}
+
+	now := time.Now().Unix()
+	c.processLine(fmt.Sprintf("foo.bar 1 %d", now))
+	for _, ts := range []string{"NaN", "+Inf", "-Inf", "Inf"} {
+		c.processLine(fmt.Sprintf("foo.bar 2 %s", ts))
+		c.processLine(fmt.Sprintf("only.%s 2 %s", ts, ts))
+	}
+	// Flush: processSamples handles messages in order, so every sample sent
+	// above is stored before it sees nil.
+	c.sampleCh <- nil
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if assert.Len(t, c.samples, 1, "non-finite timestamp samples must not be stored") {
+		sample := c.samples["foo.bar"]
+		if assert.NotNil(t, sample) {
+			assert.Equal(t, float64(1), sample.Value, "good sample must not be overwritten")
+			assert.Equal(t, now, sample.Timestamp.Unix())
+		}
+	}
+}

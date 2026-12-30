@@ -30,8 +30,10 @@ echo "test_udp 1234 $(date +%s)" | nc -u -w1 localhost 9109
 
 Metrics will be available on [http://localhost:9108/metrics](http://localhost:9108/metrics).
 
-To avoid using unbounded memory, metrics will be garbage collected five minutes after
-they are last pushed to. This is configurable with the `--graphite.sample-expiry` flag.
+To avoid using unbounded memory, samples expire five minutes after the timestamp in
+the Graphite message, not five minutes after they are received. Expired samples are
+omitted from `/metrics` even if they were just received. Configure this interval with
+the `--graphite.sample-expiry` flag.
 
 ## Graphite Tags
 

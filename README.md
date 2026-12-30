@@ -169,7 +169,7 @@ Explicitly dropped metrics also increment `graphite_dropped_samples_total`.
 
 ### Conversion from legacy configuration
 
-If you have an existing config file using the legacy mapping syntax, you may use [statsd-exporter-convert](https://github.com/bakins/statsd-exporter-convert) to update to the new YAML based syntax.  Here we convert the old example synatx:
+If you have an existing config file using the legacy mapping syntax, you may use [statsd-exporter-convert](https://github.com/bakins/statsd-exporter-convert) to update to the new YAML based syntax.  Here we convert the old example syntax:
 
 ```console
 $ go get -u github.com/bakins/statsd-exporter-convert
